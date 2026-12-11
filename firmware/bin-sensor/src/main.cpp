@@ -61,6 +61,36 @@ void goToSleep(int minutes) {
   esp_deep_sleep_start();
 }
 
+#ifdef DEMO_INTERVAL_SECONDS
+// Presentation mode: stay awake, keep WiFi connected and send a reading every DEMO_INTERVAL_SECONDS.
+// Uses far more power than deep sleep: run it on USB power or a charged battery.
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  sensorBegin();
+  delay(500);
+  Serial.printf("\nDemo mode: a reading every %d s\n", DEMO_INTERVAL_SECONDS);
+}
+
+void loop() {
+  static uint32_t n = 0;
+  uint32_t started = millis();
+  float distance = -1;
+  uint32_t t0 = millis();
+  while (distance < 0 && millis() - t0 < 3000) distance = readDistance(7);
+  float battery = readBattery();
+  Serial.printf("\n#%lu  distance: %.1f cm  battery: %.2f V\n", (unsigned long)++n, distance, battery);
+  if (WiFi.status() != WL_CONNECTED) { WiFi.disconnect(true); delay(200); }
+  if (WiFi.status() != WL_CONNECTED && !connectWifi()) {
+    Serial.printf("WiFi \"%s\" not found or wrong password\n", WIFI_SSID);
+  } else {
+    int code = sendReading(distance, battery);
+    if (code <= 0) Serial.printf("Send failed (%d): %s\n", code, HTTPClient::errorToString(code).c_str());
+  }
+  uint32_t spent = millis() - started, period = DEMO_INTERVAL_SECONDS * 1000UL;
+  if (spent < period) delay(period - spent);
+}
+#else
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -89,3 +119,4 @@ void setup() {
 }
 
 void loop() {}
+#endif

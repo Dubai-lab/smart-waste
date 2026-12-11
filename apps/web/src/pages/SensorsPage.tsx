@@ -11,6 +11,16 @@ import { Badge, Button, Card, Field, Input, Modal, PageHeader, QueryView, Select
 /** A sensor that wakes every 30–60 min is "offline" after 3 missed check-ins. */
 const STALE_MS = 3 * 3600_000;
 const LOW_BATTERY_V = 3.4;
+/** Approximate charge of a single Li-ion cell from its resting voltage (3.3 V empty … 4.2 V full). */
+const LIION: [number, number][] = [[3.3, 0], [3.5, 10], [3.6, 20], [3.7, 40], [3.8, 55], [3.9, 70], [4.0, 80], [4.1, 92], [4.2, 100]];
+function batteryPct(v: number): number {
+  if (v <= LIION[0][0]) return 0;
+  for (let i = 1; i < LIION.length; i++) {
+    const [v1, p1] = LIION[i], [v0, p0] = LIION[i - 1];
+    if (v <= v1) return Math.round(p0 + ((v - v0) / (v1 - v0)) * (p1 - p0));
+  }
+  return 100;
+}
 const FULL_PCT = 90;
 
 interface Sensor {
@@ -65,8 +75,9 @@ export default function SensorsPage() {
                     </td>
                     <td className="num">{s.last_distance_cm == null ? '—' : `${s.last_distance_cm.toFixed(1)} cm`}</td>
                     <td>{s.last_battery_v == null ? '—'
-                      : s.last_battery_v < LOW_BATTERY_V ? <Badge tone="danger">{s.last_battery_v.toFixed(2)} V low</Badge>
-                      : <span className="num">{s.last_battery_v.toFixed(2)} V</span>}</td>
+                      : s.last_battery_v < 1 ? <span className="text-muted-fg">USB power</span>
+                      : s.last_battery_v < LOW_BATTERY_V ? <Badge tone="danger">{batteryPct(s.last_battery_v)}% · {s.last_battery_v.toFixed(2)} V low</Badge>
+                      : <span className="num">{batteryPct(s.last_battery_v)}% · {s.last_battery_v.toFixed(2)} V</span>}</td>
                     <td>{stale ? <Badge tone="warning">{s.last_seen_at ? `Offline · ${relative(s.last_seen_at)}` : 'Never'}</Badge> : relative(s.last_seen_at!)}</td>
                     <td><button className="num cursor-pointer text-left underline decoration-dotted underline-offset-2 hover:text-primary" onClick={() => setEditing(s)}>
                       empty {s.empty_cm} cm · full {s.full_cm} cm</button></td>
