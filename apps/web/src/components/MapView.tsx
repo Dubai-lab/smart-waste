@@ -19,10 +19,12 @@ export function MapView({ children, center, zoom = 14, className = 'h-[420px]', 
     <div className={`overflow-hidden rounded-lg border border-border ${className}`} role="region" aria-label={label}>
       <MapContainer center={center ?? [KIGALI_CENTER.lat, KIGALI_CENTER.lng]} zoom={zoom} className="h-full w-full" scrollWheelZoom>
         <LayersControl position="topright">
+          {/* OpenStreetMap is the default: in Kigali it shows buildings, street names and landmarks
+              (e.g. UNILAK), where Esri's street map is mostly empty at house zoom */}
           <LayersControl.BaseLayer checked name="Map">
             <TileLayer
-              attribution='Map &copy; <a href="https://www.esri.com">Esri</a>, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-              url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
+              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+              url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
               maxZoom={19}
             />
           </LayersControl.BaseLayer>
@@ -37,18 +39,32 @@ export function MapView({ children, center, zoom = 14, className = 'h-[420px]', 
               <TileLayer url="https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}" maxZoom={19} />
             </LayerGroup>
           </LayersControl.BaseLayer>
-          <LayersControl.BaseLayer name="OpenStreetMap">
+          <LayersControl.BaseLayer name="Esri streets">
             <TileLayer
-              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+              attribution='Map &copy; <a href="https://www.esri.com">Esri</a>, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+              url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
               maxZoom={19}
             />
           </LayersControl.BaseLayer>
         </LayersControl>
+        <SizeFix />
         {children}
       </MapContainer>
     </div>
   );
+}
+
+/** A map opened inside an animated dialog is measured while it is still growing; measure again once it has settled,
+ *  otherwise parts of the map stay grey and clicks land beside the pointer. */
+function SizeFix() {
+  const map = useMap();
+  useEffect(() => {
+    const timers = [60, 350, 800].map((ms) => setTimeout(() => map.invalidateSize(), ms));
+    const ro = new ResizeObserver(() => map.invalidateSize());
+    ro.observe(map.getContainer());
+    return () => { timers.forEach(clearTimeout); ro.disconnect(); };
+  }, [map]);
+  return null;
 }
 
 /** Fit the map to a set of points once they are known. */
@@ -81,6 +97,7 @@ export function PlaceSearch({ onPick }: { onPick: (lat: number, lng: number) => 
   const [results, setResults] = useState<Place[]>([]);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [photonDown, setPhotonDown] = useState(false); // suggestion service unreachable: search on Enter instead
   const picked = useRef(false); // filling the box with a chosen place must not search again
 
   // Typing and clicking in the box must not pan the map or drop a pin
@@ -94,6 +111,7 @@ export function PlaceSearch({ onPick }: { onPick: (lat: number, lng: number) => 
     const term = text.trim();
     if (picked.current) { picked.current = false; return; }
     if (term.length < 3) { setResults([]); return; }
+    if (photonDown) { setResults([]); setOpen(true); return; }
     const ctl = new AbortController();
     const t = setTimeout(async () => {
       setBusy(true);
@@ -113,13 +131,37 @@ export function PlaceSearch({ onPick }: { onPick: (lat: number, lng: number) => 
         }));
         setOpen(true);
       } catch (e) {
-        if ((e as Error).name !== 'AbortError') setResults([]);
+        if ((e as Error).name !== 'AbortError') { setResults([]); setPhotonDown(true); setOpen(true); }
       } finally {
         setBusy(false);
       }
     }, 400);
     return () => { clearTimeout(t); ctl.abort(); };
-  }, [text]);
+  }, [text, photonDown]);
+
+  /** OpenStreetMap's own search (Nominatim). Its rules allow one request per search, not search-as-you-type,
+   *  so it runs on Enter (and is the only search when the suggestion service is down). */
+  async function searchOsm() {
+    const term = text.trim();
+    if (term.length < 2) return;
+    setBusy(true); setOpen(true);
+    try {
+      const u = new URL('https://nominatim.openstreetmap.org/search');
+      u.search = new URLSearchParams({ q: term, format: 'jsonv2', limit: '6', countrycodes: 'rw', 'accept-language': 'en', viewbox: '29.95,-1.85,30.25,-2.05' }).toString();
+      const res = await fetch(u);
+      if (!res.ok) throw new Error(String(res.status));
+      const json = await res.json();
+      setResults((json ?? []).map((r: any) => {
+        const parts = String(r.display_name ?? '').split(', ');
+        return { label: r.name || parts[0] || 'Unnamed place', detail: parts.slice(1, 4).join(', '), lat: Number(r.lat), lng: Number(r.lon) };
+      }));
+    } catch {
+      setResults([]);
+      toast.error('Place search is unavailable right now. Zoom the map and click on the house instead.');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   function choose(r: Place) {
     picked.current = true;
@@ -134,7 +176,7 @@ export function PlaceSearch({ onPick }: { onPick: (lat: number, lng: number) => 
   }
 
   function onKey(e: KeyboardEvent<HTMLInputElement>) {
-    if (e.key === 'Enter') { e.preventDefault(); if (results[0]) choose(results[0]); }
+    if (e.key === 'Enter') { e.preventDefault(); if (results[0] && !photonDown) choose(results[0]); else void searchOsm(); }
     if (e.key === 'Escape') setOpen(false);
   }
 
@@ -174,7 +216,9 @@ export function PlaceSearch({ onPick }: { onPick: (lat: number, lng: number) => 
               </button>
             </li>
           ))}
-          {!busy && results.length === 0 && <li className="px-3 py-1.5 text-slate-500">No places found. Try a nearby landmark or street.</li>}
+          {!busy && results.length === 0 && (photonDown
+            ? <li className="px-3 py-1.5 text-slate-500">Press Enter to search OpenStreetMap.</li>
+            : <li className="px-3 py-1.5 text-slate-500">No places found. Press Enter to search OpenStreetMap, or try a nearby landmark.</li>)}
           {busy && results.length === 0 && <li className="px-3 py-1.5 text-slate-500">Searching…</li>}
         </ul>
       )}
