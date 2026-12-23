@@ -8,8 +8,12 @@ import { relative } from '../lib/format';
 import { useRealtimeInvalidate } from '../hooks/useRealtime';
 import { Badge, Button, Card, Field, Input, Modal, PageHeader, QueryView, Select, Table } from '../components/ui';
 
-/** A sensor that wakes every 30–60 min is "offline" after 3 missed check-ins. */
-const STALE_MS = 3 * 3600_000;
+/** A sensor is "offline" after missing 3 reports (at least 1 hour). */
+const staleMs = (intervalS: number) => Math.max(3 * intervalS * 1000, 3600_000);
+/** Report intervals the bin understands. Under 5 min the bin stays awake (uses far more battery). */
+const INTERVALS: [number, string][] = [[10, 'Every 10 s (presentation, drains the battery)'], [60, 'Every 1 min (testing)'], [300, 'Every 5 min'],
+  [900, 'Every 15 min'], [1800, 'Every 30 min (normal)'], [3600, 'Every 1 hour']];
+const every = (sec: number) => sec < 60 ? `${sec} s` : sec < 3600 ? `${Math.round(sec / 60)} min` : `${+(sec / 3600).toFixed(1)} h`;
 const LOW_BATTERY_V = 3.4;
 /** Approximate charge of a single Li-ion cell from its resting voltage (3.3 V empty … 4.2 V full). */
 const LIION: [number, number][] = [[3.3, 0], [3.5, 10], [3.6, 20], [3.7, 40], [3.8, 55], [3.9, 70], [4.0, 80], [4.1, 92], [4.2, 100]];
@@ -26,6 +30,7 @@ const FULL_PCT = 90;
 interface Sensor {
   id: string; household_id: string; empty_cm: number; full_cm: number;
   last_distance_cm: number | null; last_fill_pct: number | null; last_battery_v: number | null; last_seen_at: string | null;
+  report_interval_s: number; fw_version: number | null; last_rssi: number | null; last_error: string | null;
   households: { label: string; address: string | null } | null;
 }
 
@@ -37,7 +42,7 @@ export default function SensorsPage() {
   const sensors = useQuery({
     queryKey: ['bin-sensors'],
     queryFn: () => q(supabase.from('bin_sensors')
-      .select('id, household_id, empty_cm, full_cm, last_distance_cm, last_fill_pct, last_battery_v, last_seen_at, households(label, address)')
+      .select('id, household_id, empty_cm, full_cm, last_distance_cm, last_fill_pct, last_battery_v, last_seen_at, report_interval_s, fw_version, last_rssi, last_error, households(label, address)')
       .order('created_at')) as unknown as Promise<Sensor[]>,
   });
   useRealtimeInvalidate(['bin_sensors'], [['bin-sensors']]);
@@ -56,13 +61,15 @@ export default function SensorsPage() {
       <Card>
         <QueryView query={sensors} empty={{ title: 'No sensors yet', text: 'Add a sensor to a household to get its device key.' }}>
           {(rows) => (
-            <Table head={['Household', 'Fill', 'Distance', 'Battery', 'Last seen', 'Calibration', '']}>
+            <Table head={['Household', 'Fill', 'Distance', 'Battery', 'Last seen', 'Settings', '']}>
               {rows.map((s) => {
-                const stale = !s.last_seen_at || Date.now() - new Date(s.last_seen_at).getTime() > STALE_MS;
+                const stale = !s.last_seen_at || Date.now() - new Date(s.last_seen_at).getTime() > staleMs(s.report_interval_s);
+                const noEcho = s.last_error === 'no_echo' && !stale;
                 const fill = s.last_fill_pct;
                 return (
                   <tr key={s.id}>
-                    <td><p className="font-medium">{s.households?.label ?? '—'}</p><p className="text-xs text-muted-fg">{s.households?.address ?? ''}</p></td>
+                    <td><p className="font-medium">{s.households?.label ?? '—'}</p><p className="text-xs text-muted-fg">{s.households?.address ?? ''}</p>
+                      <p className="text-xs text-muted-fg">Every {every(s.report_interval_s)}{s.fw_version != null ? ` · firmware v${s.fw_version}` : ''}{s.last_rssi != null ? ` · WiFi ${s.last_rssi} dBm` : ''}</p></td>
                     <td className="min-w-40">
                       {fill == null ? <span className="text-muted-fg">No data</span> : (
                         <div className="flex items-center gap-2">
@@ -72,6 +79,7 @@ export default function SensorsPage() {
                           <span className="num font-medium">{Math.round(fill)}%</span>
                         </div>
                       )}
+                      {noEcho && <div className="mt-1"><Badge tone="warning">No echo · check the probe</Badge></div>}
                     </td>
                     <td className="num">{s.last_distance_cm == null ? '—' : `${s.last_distance_cm.toFixed(1)} cm`}</td>
                     <td>{s.last_battery_v == null ? '—'
@@ -114,19 +122,19 @@ function SensorForm({ sensor, onClose, onKey }: { sensor?: Sensor; onClose: () =
     queryFn: () => q(supabase.from('households').select('id, label, address').eq('active', true).order('label')) as Promise<{ id: string; label: string; address: string | null }[]>,
   });
   const save = useMutation({
-    mutationFn: (b: { household_id?: string; empty_cm: number; full_cm: number; newKey?: boolean }) => sensor && !b.newKey
-      ? api(`/iot/sensors/${sensor.id}`, { method: 'PATCH', body: { empty_cm: b.empty_cm, full_cm: b.full_cm } })
-      : api<{ device_key: string }>('/iot/sensors', { body: { household_id: b.household_id ?? sensor!.household_id, empty_cm: b.empty_cm, full_cm: b.full_cm } }),
+    mutationFn: (b: { household_id?: string; empty_cm: number; full_cm: number; report_interval_s: number; newKey?: boolean }) => sensor && !b.newKey
+      ? api(`/iot/sensors/${sensor.id}`, { method: 'PATCH', body: { empty_cm: b.empty_cm, full_cm: b.full_cm, report_interval_s: b.report_interval_s } })
+      : api<{ device_key: string }>('/iot/sensors', { body: { household_id: b.household_id ?? sensor!.household_id, empty_cm: b.empty_cm, full_cm: b.full_cm, report_interval_s: b.report_interval_s } }),
     onSuccess: (r: any) => {
       void qc.invalidateQueries({ queryKey: ['bin-sensors'] });
       onClose();
-      if (r?.device_key) onKey(r.device_key); else toast.success('Calibration saved');
+      if (r?.device_key) onKey(r.device_key); else toast.success('Sensor settings saved');
     },
     onError: (e: Error) => toast.error(e.message),
   });
   const read = (form: HTMLFormElement) => {
     const f = new FormData(form);
-    return { household_id: (f.get('household_id') as string) || undefined, empty_cm: Number(f.get('empty_cm')), full_cm: Number(f.get('full_cm')) };
+    return { household_id: (f.get('household_id') as string) || undefined, empty_cm: Number(f.get('empty_cm')), full_cm: Number(f.get('full_cm')), report_interval_s: Number(f.get('report_interval_s')) };
   };
 
   return (
@@ -149,8 +157,16 @@ function SensorForm({ sensor, onClose, onKey }: { sensor?: Sensor; onClose: () =
         <Field label="Empty distance (cm)" required hint="From the probe to the bottom of the empty bin. Point the sensor into the empty bin and use its reading.">
           {(id, d) => <Input id={id} name="empty_cm" type="number" step="0.5" min={10} max={500} required defaultValue={sensor?.empty_cm ?? 60} aria-describedby={d} />}
         </Field>
-        <Field label="Full distance (cm)" required hint="From the probe to the waste when the bin counts as full. Not less than 22 cm: the probe cannot see closer than about 20 cm.">
+        <Field label="Full distance (cm)" required hint="From the probe to the waste when the bin counts as full. The probe cannot see closer than about 20 cm, so use 20 cm or more: a full bin then reads about 92–100%.">
           {(id, d) => <Input id={id} name="full_cm" type="number" step="0.5" min={5} max={400} required defaultValue={sensor?.full_cm ?? 25} aria-describedby={d} />}
+        </Field>
+        <Field label="Report interval" hint="A sleeping bin picks up a change at its next report. Under 5 minutes the bin stays awake: use it only for presentations, on a charged battery.">
+          {(id, d) => (
+            <Select id={id} name="report_interval_s" defaultValue={String(sensor?.report_interval_s ?? 1800)} aria-describedby={d}>
+              {INTERVALS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+              {sensor && !INTERVALS.some(([v]) => v === sensor.report_interval_s) && <option value={sensor.report_interval_s}>Every {every(sensor.report_interval_s)}</option>}
+            </Select>
+          )}
         </Field>
       </form>
     </Modal>
