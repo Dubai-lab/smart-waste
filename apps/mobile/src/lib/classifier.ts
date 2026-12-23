@@ -4,6 +4,7 @@
  * Works fully offline; the photo never leaves the phone.
  */
 import { loadTensorflowModel, type TensorflowModel } from 'react-native-fast-tflite';
+import { Asset } from 'expo-asset';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import jpeg from 'jpeg-js';
 import { SORT_CLASSES, type SortClass } from '@sw/shared';
@@ -11,8 +12,19 @@ import { SORT_CLASSES, type SortClass } from '@sw/shared';
 const SIZE = 224;
 let model: Promise<TensorflowModel> | null = null;
 
+/**
+ * In a release build the bundled model is an Android resource, not a URL, and passing require(..) straight to
+ * fast-tflite fails ("MalformedURLException assets_model_waste_classifier"). expo-asset copies it to a local
+ * file first, which works in debug and release, on Android and iOS.
+ */
+async function loadModel(): Promise<TensorflowModel> {
+  const asset = Asset.fromModule(require('../../assets/model/waste_classifier.tflite'));
+  await asset.downloadAsync();
+  return loadTensorflowModel({ url: asset.localUri ?? asset.uri }, []);
+}
+
 function getModel() {
-  model ??= loadTensorflowModel(require('../../assets/model/waste_classifier.tflite'), []);
+  model ??= loadModel().catch((e) => { model = null; throw e; });   // allow a retry after a failure
   return model;
 }
 

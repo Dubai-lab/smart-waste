@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { View } from 'react-native';
 import { router } from 'expo-router';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { BatteryLow, Bell, CalendarDays, CheckCircle2, Gift, PackagePlus, RadioTower, Trash2, Truck, Wallet } from 'lucide-react-native';
+import { AlertTriangle, BatteryLow, Bell, CalendarDays, CheckCircle2, Gift, PackagePlus, RadioTower, Trash2, Truck, Wallet } from 'lucide-react-native';
 import type { HouseholdSummary } from '@sw/shared';
 import { supabase, q } from '../../lib/supabase';
 import { useAuth } from '../../lib/auth';
@@ -12,7 +12,7 @@ import { dateTime, day, money, time } from '../../lib/format';
 import { Badge, Button, Card, IconCircle, QueryState, Row, Screen, Text } from '../../components/ui';
 import { font, useColors } from '../../lib/theme';
 
-/** Same window as public.has_live_sensor(): a sensor that checked in within 3 h reports full bins itself. */
+/** Same rule as public.has_live_sensor(): a sensor that checked in within 3 h and measured (had an echo) reports full bins itself. */
 const SENSOR_LIVE_MS = 3 * 3600_000;
 
 export default function Home() {
@@ -25,7 +25,7 @@ export default function Home() {
   const summary = useQuery({ queryKey: key, enabled: !!household, queryFn: () => q(supabase.rpc('household_summary', { hid: household!.id })) as Promise<HouseholdSummary> });
   const sensor = useQuery({
     queryKey: ['bin-sensor', household?.id], enabled: !!household,
-    queryFn: async () => (await supabase.from('bin_sensors').select('last_fill_pct, last_battery_v, last_seen_at').eq('household_id', household!.id).maybeSingle()).data,
+    queryFn: async () => (await supabase.from('bin_sensors').select('last_fill_pct, last_battery_v, last_seen_at, last_error').eq('household_id', household!.id).maybeSingle()).data,
   });
   const unread = useQuery({ queryKey: ['unread'], queryFn: async () => (await supabase.from('notifications').select('id', { count: 'exact', head: true }).is('read_at', null)).count ?? 0 });
   useRealtimeInvalidate(
@@ -34,7 +34,9 @@ export default function Home() {
     [key, ['unread'], ['bin-sensor', household?.id]],
   );
 
-  const sensorLive = !!sensor.data?.last_seen_at && Date.now() - new Date(sensor.data.last_seen_at).getTime() < SENSOR_LIVE_MS;
+  const sensorRecent = !!sensor.data?.last_seen_at && Date.now() - new Date(sensor.data.last_seen_at).getTime() < SENSOR_LIVE_MS;
+  const sensorNoEcho = sensorRecent && sensor.data?.last_error === 'no_echo';
+  const sensorLive = sensorRecent && !sensorNoEcho;
 
   const report = useMutation({
     mutationFn: (type: 'bin_full' | 'extra_pickup') => q(supabase.from('bin_reports').insert({ household_id: household!.id, type, created_by: profile!.id, channel: 'app' }).select()),
@@ -77,8 +79,9 @@ export default function Home() {
               )}
             </Card>
 
-            {sensor.data?.last_fill_pct != null && (() => {
-              const fill = Math.round(sensor.data.last_fill_pct);
+            {sensor.data?.last_seen_at && (() => {
+              const fill = Math.round(sensor.data.last_fill_pct ?? 0);
+              const showFill = sensorLive && sensor.data.last_fill_pct != null;
               const tone = fill >= 90 ? c.danger : fill >= 60 ? c.warning : c.primary;
               return (
                 <Card index={1}>
@@ -86,14 +89,23 @@ export default function Home() {
                     <IconCircle icon={RadioTower} color={c.primaryStrong} bg={c.primarySoft} size={36} />
                     <View style={{ flex: 1 }}>
                       <Text variant="caption" muted>{t('binSensor')}</Text>
-                      <Text variant="title">{t('binLevel', { p: fill })}</Text>
+                      <Text variant="title">{showFill ? t('binLevel', { p: fill }) : '—'}</Text>
                     </View>
                     <Text variant="small" muted>{t('sensorSeen', { t: dateTime(sensor.data.last_seen_at) })}</Text>
                   </Row>
-                  <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: fill }}
-                    style={{ height: 8, borderRadius: 4, backgroundColor: c.muted, overflow: 'hidden' }}>
-                    <View style={{ width: `${fill}%`, height: '100%', borderRadius: 4, backgroundColor: tone }} />
-                  </View>
+                  {showFill ? (
+                    <View accessibilityRole="progressbar" accessibilityValue={{ min: 0, max: 100, now: fill }}
+                      style={{ height: 8, borderRadius: 4, backgroundColor: c.muted, overflow: 'hidden' }}>
+                      <View style={{ width: `${fill}%`, height: '100%', borderRadius: 4, backgroundColor: tone }} />
+                    </View>
+                  ) : (
+                    <Row>
+                      <AlertTriangle size={18} color={c.warning} />
+                      <Text variant="small" muted style={{ flex: 1 }}>
+                        {sensorNoEcho ? t('sensorNoEcho') : t('sensorOffline', { t: dateTime(sensor.data.last_seen_at) })}
+                      </Text>
+                    </Row>
+                  )}
                   {sensor.data.last_battery_v != null && sensor.data.last_battery_v > 1 && sensor.data.last_battery_v < 3.4 &&
                     <Badge tone="warning" icon={BatteryLow} label={t('sensorBattery')} />}
                 </Card>
